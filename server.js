@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
@@ -6,14 +7,29 @@ import nodemailer from "nodemailer";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const DATA_DIR = path.resolve(__dirname, "data");
+const MEDIA_DIR = path.resolve(DATA_DIR, "media");
+const STORE_FILE = path.resolve(DATA_DIR, "store.json");
+const MAX_SSE_CLIENTS = 200;
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const APP_URL = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "sarvathdairy@gmail.com").trim().toLowerCase();
 const ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || "").trim();
-const BREVO_API_KEY = (process.env.BREVO_API_KEY || "").trim();
-const BREVO_SENDER_EMAIL = (process.env.BREVO_SENDER_EMAIL || ADMIN_EMAIL).trim();
+function normalizeApiKey(raw) {
+  let val = String(raw || "").trim();
+  if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    val = val.slice(1, -1).trim();
+  }
+  if (/^bearer\s+/i.test(val)) {
+    val = val.replace(/^bearer\s+/i, "").trim();
+  }
+  return val;
+}
+
+const BREVO_API_KEY = normalizeApiKey(process.env.BREVO_API_KEY);
+const BREVO_SENDER_EMAIL = String(process.env.BREVO_SENDER_EMAIL || ADMIN_EMAIL).trim().replace(/^["']|["']$/g, "");
 const MAIL_USERNAME = (process.env.MAIL_USERNAME || "").trim();
 const MAIL_PASSWORD = (process.env.MAIL_PASSWORD || "").trim();
 const GMAIL_SMTP_CONFIGURED = Boolean(MAIL_USERNAME && MAIL_PASSWORD);
@@ -144,6 +160,135 @@ const confirmEmailCooldowns = new Map(); // purpose -> lastSentAtMs
 const adminSessions = new Map(); // sha256(token) -> { createdAt, lastSeenAt, expiresAt }
 const authAttempts = new Map(); // key -> { count, windowStart, lockedUntil }
 let adminPasswordHash = null; // format: "saltHex:scryptHex"
+let storeVersion = 1;
+
+// --- Real-time SSE broadcast hub (server-authoritative live sync) ---
+const sseClients = new Set();
+
+function broadcastEvent(type, payload = {}) {
+  storeVersion += 1;
+  const data = JSON.stringify({ type, version: storeVersion, ...payload });
+  const frame = `event: ${type}\ndata: ${data}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(frame);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+// --- Safe persistent store (survives restarts; media confined to MEDIA_DIR) ---
+function ensureDataDirs() {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+}
+
+function resolveMediaPath(id) {
+  if (!/^[0-9a-f-]{36}$/.test(String(id || ""))) return null;
+  const resolved = path.resolve(MEDIA_DIR, id);
+  if (!resolved.startsWith(MEDIA_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function savePersistedStore() {
+  try {
+    ensureDataDirs();
+    const mediaMeta = {};
+    for (const [id, item] of uploadedMedia.entries()) {
+      mediaMeta[id] = { mimeType: item.mimeType, size: item.size, createdAt: item.createdAt };
+    }
+    const snapshot = {
+      version: storeVersion,
+      nextProductId,
+      products: Array.from(products.values()),
+      siteSettings,
+      nextOrderDbId,
+      customerOrders,
+      nextInquiryId,
+      orderInquiries,
+      nextAdId,
+      heroAds,
+      mediaMeta,
+      adminPasswordHash,
+    };
+    const tmpFile = `${STORE_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), "utf8");
+    fs.renameSync(tmpFile, STORE_FILE);
+  } catch (err) {
+    console.error("Could not persist store:", err?.message || err);
+  }
+}
+
+function loadPersistedStore() {
+  try {
+    if (!fs.existsSync(STORE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
+    if (!raw || typeof raw !== "object") return;
+
+    if (Array.isArray(raw.products)) {
+      products.clear();
+      for (const p of raw.products) {
+        if (p && Number.isFinite(Number(p.id))) {
+          products.set(Number(p.id), { ...p, id: Number(p.id) });
+        }
+      }
+      if (Number.isFinite(Number(raw.nextProductId))) {
+        nextProductId = Math.max(1, Number(raw.nextProductId));
+      } else {
+        nextProductId = Math.max(0, ...Array.from(products.keys())) + 1;
+      }
+    }
+    if (raw.siteSettings && typeof raw.siteSettings === "object") {
+      siteSettings = { ...siteSettings, ...raw.siteSettings };
+    }
+    if (Array.isArray(raw.customerOrders)) {
+      customerOrders.length = 0;
+      customerOrders.push(...raw.customerOrders);
+      nextOrderDbId = Number.isFinite(Number(raw.nextOrderDbId))
+        ? Math.max(1, Number(raw.nextOrderDbId))
+        : customerOrders.length + 1;
+    }
+    if (Array.isArray(raw.orderInquiries)) {
+      orderInquiries.length = 0;
+      orderInquiries.push(...raw.orderInquiries);
+      nextInquiryId = Number.isFinite(Number(raw.nextInquiryId))
+        ? Math.max(1, Number(raw.nextInquiryId))
+        : orderInquiries.length + 1;
+    }
+    if (Array.isArray(raw.heroAds)) {
+      heroAds.length = 0;
+      heroAds.push(...raw.heroAds);
+      nextAdId = Number.isFinite(Number(raw.nextAdId))
+        ? Math.max(1, Number(raw.nextAdId))
+        : Math.max(0, ...heroAds.map((a) => Number(a.id) || 0)) + 1;
+    }
+    if (raw.mediaMeta && typeof raw.mediaMeta === "object") {
+      uploadedMedia.clear();
+      for (const [id, meta] of Object.entries(raw.mediaMeta)) {
+        const mediaPath = resolveMediaPath(id);
+        if (!mediaPath || !meta || typeof meta.mimeType !== "string") continue;
+        if (!ALLOWED_IMAGE_TYPES.has(meta.mimeType) && !ALLOWED_VIDEO_TYPES.has(meta.mimeType)) continue;
+        if (fs.existsSync(mediaPath)) {
+          uploadedMedia.set(id, {
+            mimeType: meta.mimeType,
+            size: Number(meta.size) || fs.statSync(mediaPath).size,
+            createdAt: Number(meta.createdAt) || Date.now(),
+          });
+        }
+      }
+    }
+    if (typeof raw.adminPasswordHash === "string" && raw.adminPasswordHash.includes(":")) {
+      adminPasswordHash = raw.adminPasswordHash;
+    }
+    if (Number.isFinite(Number(raw.version))) {
+      storeVersion = Math.max(1, Number(raw.version));
+    }
+  } catch (err) {
+    console.error("Could not load persisted store:", err?.message || err);
+  }
+}
+
+loadPersistedStore();
 
 // --- Helpers ---
 function escapeHtml(value) {
@@ -375,15 +520,24 @@ function checkRateLimit(req, bucket) {
 function recordAuthFailure(req, bucket) {
   const now = Date.now();
   const key = getRateKey(req, bucket);
-  const entry = authAttempts.get(key);
+  let entry = authAttempts.get(key);
   if (!entry || now - entry.windowStart > AUTH_WINDOW_MS) {
-    authAttempts.set(key, { count: 1, windowStart: now, lockedUntil: 0 });
-    return;
+    entry = { count: 1, windowStart: now, lockedUntil: 0 };
+    authAttempts.set(key, entry);
+  } else {
+    entry.count += 1;
   }
-  entry.count += 1;
-  if (entry.count >= AUTH_MAX_ATTEMPTS) {
+  const locked = entry.count >= AUTH_MAX_ATTEMPTS;
+  if (locked) {
     entry.lockedUntil = now + AUTH_LOCKOUT_MS;
   }
+  return {
+    attemptsUsed: entry.count,
+    maxAttempts: AUTH_MAX_ATTEMPTS,
+    attemptsRemaining: Math.max(0, AUTH_MAX_ATTEMPTS - entry.count),
+    locked,
+    retryAfterSec: locked ? Math.ceil(AUTH_LOCKOUT_MS / 1000) : 0,
+  };
 }
 
 function clearAuthFailures(req, bucket) {
@@ -412,43 +566,91 @@ function getSmtpTransporter() {
   return smtpTransporter;
 }
 
-async function deliverAdminEmail({ subject, htmlContent }) {
-  if (BREVO_API_KEY) {
-    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
-      method: "POST",
-      headers: {
-        "api-key": BREVO_API_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        sender: { name: "Sarvath Dairy Security", email: BREVO_SENDER_EMAIL },
-        to: [{ email: ADMIN_EMAIL, name: "Sarvath Admin" }],
-        subject,
-        htmlContent,
-      }),
-    });
-    if (!resp.ok) {
-      let errInfo = "";
-      try {
-        const body = await resp.json();
-        errInfo = String(body?.code || body?.message || "").slice(0, 140);
-      } catch {
-        errInfo = "";
-      }
-      console.error(`Brevo admin email failed (HTTP ${resp.status})${errInfo ? ": " + errInfo : ""}`);
-      return false;
+async function readBrevoError(resp) {
+  try {
+    const body = await resp.json();
+    const parts = [body?.code, body?.message]
+      .filter((v) => typeof v === "string" && v.trim())
+      .map((v) => v.trim());
+    let detail = parts.join(" - ").slice(0, 220);
+    if (BREVO_API_KEY && detail.includes(BREVO_API_KEY)) {
+      detail = detail.split(BREVO_API_KEY).join("[redacted]");
     }
-    return true;
+    return detail;
+  } catch {
+    return "";
   }
+}
+
+function buildBrevoUserError(status, detail) {
+  const lower = String(detail || "").toLowerCase();
+  if (BREVO_API_KEY.startsWith("xsmtpsib-")) {
+    return "Your BREVO_API_KEY is a Brevo SMTP key (starts with xsmtpsib-). Replace it in Settings -> Secrets with a Brevo API v3 key (starts with xkeysib-) from Brevo -> SMTP & API -> API Keys.";
+  }
+  if (status === 401) {
+    if (lower.includes("ip")) {
+      const ipMatch = String(detail || "").match(/ip address\s+([0-9a-fA-F:.]{3,45})/i);
+      const ipNote = ipMatch ? ` (${ipMatch[1].replace(/\.+$/, "")})` : "";
+      return `Brevo blocked this server's IP address${ipNote}. Add it or turn off IP blocking at https://app.brevo.com/security/authorised_ip (or set MAIL_USERNAME + MAIL_PASSWORD for Gmail SMTP).`;
+    }
+    return "Brevo rejected BREVO_API_KEY (HTTP 401 unauthorized). Create or copy a valid Brevo API v3 key (starts with xkeysib-) in Brevo -> SMTP & API -> API Keys, update BREVO_API_KEY in Settings -> Secrets, and restart the app.";
+  }
+  if (status === 400 && (lower.includes("sender") || lower.includes("email"))) {
+    return "Brevo rejected the sender email. Verify your sender address in Brevo -> Senders & IP and set BREVO_SENDER_EMAIL in Settings -> Secrets.";
+  }
+  return "Could not deliver reset email via Brevo. Please verify BREVO_API_KEY and BREVO_SENDER_EMAIL in Settings -> Secrets.";
+}
+
+async function deliverAdminEmail({ subject, htmlContent }) {
+  let lastError = "";
+  let lastStatus = 502;
+
+  if (BREVO_API_KEY) {
+    if (BREVO_API_KEY.startsWith("xsmtpsib-")) {
+      console.error("Brevo admin email failed: BREVO_API_KEY is an SMTP key (xsmtpsib-); expected a REST API v3 key (xkeysib-).");
+      lastError = buildBrevoUserError(401, "smtp key provided");
+      lastStatus = 401;
+    } else {
+      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": BREVO_API_KEY,
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sender: { name: "Sarvath Dairy Security", email: BREVO_SENDER_EMAIL },
+          to: [{ email: ADMIN_EMAIL, name: "Sarvath Admin" }],
+          subject,
+          htmlContent,
+        }),
+      });
+      if (resp.ok) {
+        return { ok: true };
+      }
+      const errInfo = await readBrevoError(resp);
+      console.error(`Brevo admin email failed (HTTP ${resp.status})${errInfo ? ": " + errInfo : ""}`);
+      lastStatus = resp.status;
+      lastError = buildBrevoUserError(resp.status, errInfo);
+    }
+  }
+
   const transporter = getSmtpTransporter();
-  if (!transporter) return false;
-  await transporter.sendMail({
-    from: `"Sarvath Dairy Security" <${MAIL_USERNAME}>`,
-    to: ADMIN_EMAIL,
-    subject,
-    html: htmlContent,
-  });
-  return true;
+  if (transporter) {
+    await transporter.sendMail({
+      from: `"Sarvath Dairy Security" <${MAIL_USERNAME}>`,
+      to: ADMIN_EMAIL,
+      subject,
+      html: htmlContent,
+    });
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    status: lastStatus,
+    error: lastError || "No email provider configured. Add a valid Brevo API v3 key (BREVO_API_KEY) or Gmail SMTP credentials in Settings -> Secrets.",
+  };
 }
 
 function buildConfirmBaseUrl(req) {
@@ -533,7 +735,8 @@ async function sendAdminVerificationEmail(code, purpose) {
       <p style="font-size: 13px; color: #4f6356; margin-top: 16px;">This code expires in 10 minutes and can only be used once. If you did not request this, you can safely ignore this email.</p>
     </div>
   `;
-  return deliverAdminEmail({ subject, htmlContent });
+  const result = await deliverAdminEmail({ subject, htmlContent });
+  return result.ok;
 }
 
 function verifyOtpCode(purpose, supplied) {
@@ -643,11 +846,17 @@ async function sendOrderConfirmationEmail(orderRequest, orderId) {
     return;
   }
 
+  if (BREVO_API_KEY.startsWith("xsmtpsib-")) {
+    console.error("Brevo order email skipped: BREVO_API_KEY is an SMTP key (xsmtpsib-); expected a REST API v3 key (xkeysib-).");
+    return;
+  }
+
   try {
-    await fetch("https://api.brevo.com/v3/smtp/email", {
+    const custResp = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
         "api-key": BREVO_API_KEY,
+        "Accept": "application/json",
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -657,15 +866,20 @@ async function sendOrderConfirmationEmail(orderRequest, orderId) {
         htmlContent,
       }),
     });
+    if (!custResp.ok) {
+      const errInfo = await readBrevoError(custResp);
+      console.error(`Brevo customer email failed (HTTP ${custResp.status})${errInfo ? ": " + errInfo : ""}`);
+    }
   } catch (err) {
     console.error("Brevo customer email error:", err?.message || err);
   }
 
   try {
-    await fetch("https://api.brevo.com/v3/smtp/email", {
+    const adminResp = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
         "api-key": BREVO_API_KEY,
+        "Accept": "application/json",
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -675,6 +889,10 @@ async function sendOrderConfirmationEmail(orderRequest, orderId) {
         htmlContent,
       }),
     });
+    if (!adminResp.ok) {
+      const errInfo = await readBrevoError(adminResp);
+      console.error(`Brevo admin order email failed (HTTP ${adminResp.status})${errInfo ? ": " + errInfo : ""}`);
+    }
   } catch (err) {
     console.error("Brevo admin email error:", err?.message || err);
   }
@@ -716,15 +934,47 @@ app.use((req, res, next) => {
 // CORS headers: avoid wildcard CORS on authenticated admin endpoints
 app.use((req, res, next) => {
   const isAdminRoute = req.path.startsWith("/api/admin");
+  const isTokenResetRoute = req.path === "/api/admin/reset-password";
   const origin = req.get("Origin");
-  const host = req.get("X-Forwarded-Host") || req.get("Host");
+  const allowedHosts = new Set();
+  String(req.get("X-Forwarded-Host") || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean)
+    .forEach((h) => allowedHosts.add(h));
+  const rawHost = String(req.get("Host") || "").trim().toLowerCase();
+  if (rawHost) allowedHosts.add(rawHost);
+  if (APP_URL) {
+    try {
+      allowedHosts.add(new URL(APP_URL).host.toLowerCase());
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
 
   if (!isAdminRoute) {
     res.setHeader("Access-Control-Allow-Origin", "*");
+  } else if (isTokenResetRoute) {
+    // Password reset page is opened directly from email/phone/new tab (may have no Origin or Origin: null)
+    // and is protected by a single-use 256-bit cryptographic token rather than cookies/sessions.
+    if (origin && origin !== "null") {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (allowedHosts.has(originHost)) {
+          res.setHeader("Access-Control-Allow-Origin", origin);
+          res.setHeader("Vary", "Origin");
+        }
+      } catch {
+        // ignore malformed Origin on token-gated reset page
+      }
+    }
   } else if (origin) {
+    if (origin === "null") {
+      return res.status(403).json({ message: "Cross-origin admin request blocked." });
+    }
     try {
-      const originHost = new URL(origin).host;
-      if (host && originHost === host) {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (allowedHosts.has(originHost)) {
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Vary", "Origin");
       } else {
@@ -743,8 +993,38 @@ app.use((req, res, next) => {
   next();
 });
 
+// --- Real-time updates stream (SSE) ---
+app.get("/api/events", (req, res) => {
+  if (sseClients.size >= MAX_SSE_CLIENTS) {
+    return res.status(503).end();
+  }
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+  sseClients.add(res);
+  res.write(`: connected\nevent: sync\ndata: ${JSON.stringify({ version: storeVersion })}\n\n`);
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    sseClients.delete(res);
+  });
+});
+
 // --- Public Dairy Endpoints (DairyController) ---
 app.get("/api/products", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   const activeProducts = Array.from(products.values())
     .filter((p) => p.active !== false)
     .sort((a, b) => {
@@ -757,10 +1037,12 @@ app.get("/api/products", (_req, res) => {
 });
 
 app.get("/api/settings", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   res.json(siteSettings);
 });
 
 app.get("/api/ads", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   const activeAds = heroAds
     .filter((ad) => ad.active !== false && ad.mediaUrl)
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.id - b.id);
@@ -769,13 +1051,16 @@ app.get("/api/ads", (_req, res) => {
 
 app.get("/api/media/:id", (req, res) => {
   const id = String(req.params.id || "");
-  if (!/^[0-9a-f-]{36}$/.test(id)) return res.sendStatus(404);
+  const mediaPath = resolveMediaPath(id);
+  if (!mediaPath) return res.sendStatus(404);
   const asset = uploadedMedia.get(id);
   if (!asset) return res.sendStatus(404);
   res.setHeader("Content-Type", asset.mimeType);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Cache-Control", "public, max-age=3600");
-  res.send(asset.buffer);
+  if (asset.buffer) return res.send(asset.buffer);
+  if (!fs.existsSync(mediaPath)) return res.sendStatus(404);
+  return res.sendFile(mediaPath);
 });
 
 app.post("/api/inquiry", (req, res) => {
@@ -789,6 +1074,7 @@ app.post("/api/inquiry", (req, res) => {
     message: String(body.message || ""),
   };
   orderInquiries.push(saved);
+  savePersistedStore();
   sendInquiryNotifications(saved);
   res
     .status(200)
@@ -847,6 +1133,8 @@ app.post("/api/orders", (req, res) => {
   };
 
   customerOrders.push(saved);
+  savePersistedStore();
+  broadcastEvent("orders:updated");
   void sendOrderConfirmationEmail(request, orderId);
 
   return res.json({
@@ -857,6 +1145,7 @@ app.post("/api/orders", (req, res) => {
 });
 
 app.get("/api/orders/history/:customerId", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   const customerId = req.params.customerId;
   const rows = customerOrders
     .filter((o) => o.customerId === customerId)
@@ -872,6 +1161,7 @@ app.get("/api/admin/status", (req, res) => {
     setupRequired,
     passcodeConfigured: Boolean(ADMIN_PASSCODE),
     emailResetAvailable: EMAIL_VERIFICATION_AVAILABLE,
+    maxAttempts: AUTH_MAX_ATTEMPTS,
     gmailUrl: GMAIL_INBOX_URL,
     authenticated: isValidAdminToken(token),
   });
@@ -896,6 +1186,7 @@ app.post("/api/admin/setup", (req, res) => {
   }
 
   adminPasswordHash = hashPassword(password);
+  savePersistedStore();
   clearAuthFailures(req, "admin-auth");
   const token = createAdminSession();
   return res.json({
@@ -916,13 +1207,26 @@ app.post("/api/admin/login", (req, res) => {
   const password = req.body?.password;
   const passwordOk =
     typeof password === "string" &&
-    (ADMIN_PASSCODE
-      ? verifyEnvPasscode(password)
-      : verifyPasswordHash(password, adminPasswordHash));
+    (adminPasswordHash
+      ? verifyPasswordHash(password, adminPasswordHash)
+      : verifyEnvPasscode(password));
 
   if (!emailOk || !passwordOk) {
-    recordAuthFailure(req, "admin-auth");
-    return res.status(401).json({ message: "Invalid admin password." });
+    const failure = recordAuthFailure(req, "admin-auth");
+    if (failure.locked) {
+      res.setHeader("Retry-After", String(Math.max(1, failure.retryAfterSec)));
+      return res.status(429).json({
+        attemptsRemaining: 0,
+        maxAttempts: failure.maxAttempts,
+        message: "Too many failed attempts. Sign-in is temporarily paused for 15 minutes. Use Forgot password? below to reset via email.",
+      });
+    }
+    const leftLabel = failure.attemptsRemaining === 1 ? "1 attempt" : `${failure.attemptsRemaining} attempts`;
+    return res.status(401).json({
+      attemptsRemaining: failure.attemptsRemaining,
+      maxAttempts: failure.maxAttempts,
+      message: `Invalid admin password. ${leftLabel} remaining.`,
+    });
   }
 
   clearAuthFailures(req, "admin-auth");
@@ -934,11 +1238,6 @@ app.post("/api/admin/forgot-password", async (req, res) => {
   const limit = checkRateLimit(req, "admin-reset");
   if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
 
-  if (ADMIN_PASSCODE) {
-    return res.status(400).json({
-      message: "Your admin password is managed by the ADMIN_PASSCODE secret in Settings -> Secrets. Update it there to change it.",
-    });
-  }
   if (!EMAIL_VERIFICATION_AVAILABLE) {
     return res.status(503).json({
       message: "Add BREVO_API_KEY in Settings -> Secrets to enable password reset emails to your admin Gmail.",
@@ -976,13 +1275,15 @@ app.post("/api/admin/forgot-password", async (req, res) => {
   `;
 
   try {
-    const sent = await deliverAdminEmail({
+    const result = await deliverAdminEmail({
       subject: "Reset Your Sarvath Dairy Admin Password",
       htmlContent,
     });
-    if (!sent) {
+    if (!result.ok) {
       pendingConfirmations.delete(tokenHash);
-      return res.status(502).json({ message: "Could not deliver reset email. Please verify BREVO_API_KEY and sender email." });
+      return res.status(502).json({
+        message: result.error || "Could not deliver reset email. Please verify BREVO_API_KEY and sender email.",
+      });
     }
   } catch (err) {
     pendingConfirmations.delete(tokenHash);
@@ -998,7 +1299,7 @@ app.post("/api/admin/forgot-password", async (req, res) => {
 });
 
 app.get("/api/admin/reset-password", (req, res) => {
-  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Cache-Control", "no-store");
   const limit = checkRateLimit(req, "admin-reset");
   if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
@@ -1036,21 +1337,12 @@ app.get("/api/admin/reset-password", (req, res) => {
 });
 
 app.post("/api/admin/reset-password", (req, res) => {
-  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Cache-Control", "no-store");
   const limit = checkRateLimit(req, "admin-reset");
   if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
 
   prunePendingConfirmations();
-  if (ADMIN_PASSCODE) {
-    return res.status(409).send(
-      renderResetPasswordHtml({
-        title: "Password Locked - Sarvath Admin",
-        heading: "Password Locked by Secret",
-        message: "Your admin password is set via ADMIN_PASSCODE in Settings -> Secrets. Update it there.",
-      })
-    );
-  }
 
   const rawToken = String(req.body?.token || "").trim();
   if (!/^[0-9a-f]{64}$/.test(rawToken)) {
@@ -1106,6 +1398,7 @@ app.post("/api/admin/reset-password", (req, res) => {
   pendingConfirmations.delete(tokenHash);
   adminPasswordHash = hashPassword(password);
   adminSessions.clear();
+  savePersistedStore();
   clearAuthFailures(req, "admin-reset");
   clearAuthFailures(req, "admin-auth");
 
@@ -1133,6 +1426,8 @@ app.post("/api/admin/products", requireAdmin, (req, res) => {
   const id = nextProductId++;
   const product = { id, ...normalizeProductPayload(req.body || {}) };
   products.set(id, product);
+  savePersistedStore();
+  broadcastEvent("products:updated");
   res.json(product);
 });
 
@@ -1142,6 +1437,8 @@ app.put("/api/admin/products/:id", requireAdmin, (req, res) => {
   if (!existing) return res.sendStatus(404);
   const updated = { id, ...normalizeProductPayload(req.body || {}, existing) };
   products.set(id, updated);
+  savePersistedStore();
+  broadcastEvent("products:updated");
   res.json(updated);
 });
 
@@ -1149,6 +1446,8 @@ app.delete("/api/admin/products/:id", requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   if (!products.has(id)) return res.sendStatus(404);
   products.delete(id);
+  savePersistedStore();
+  broadcastEvent("products:updated");
   res.sendStatus(204);
 });
 
@@ -1168,6 +1467,8 @@ app.put("/api/admin/orders/:orderId/status", requireAdmin, (req, res) => {
   const order = customerOrders.find((o) => o.orderId === orderId);
   if (!order) return res.sendStatus(404);
   order.status = status;
+  savePersistedStore();
+  broadcastEvent("order:updated", { customerId: order.customerId, orderId });
   res.json({ status, orderId });
 });
 
@@ -1190,6 +1491,8 @@ app.put("/api/admin/settings", requireAdmin, (req, res) => {
       input.founderPhotoUrl !== undefined ? sanitizeUrl(input.founderPhotoUrl) : siteSettings.founderPhotoUrl,
     logoUrl: input.logoUrl !== undefined ? sanitizeUrl(input.logoUrl) : siteSettings.logoUrl,
   };
+  savePersistedStore();
+  broadcastEvent("settings:updated");
   res.json(siteSettings);
 });
 
@@ -1224,11 +1527,25 @@ app.post("/api/admin/upload", requireAdmin, (req, res) => {
 
   if (uploadedMedia.size >= MAX_MEDIA_ITEMS) {
     const oldestKey = uploadedMedia.keys().next().value;
-    if (oldestKey) uploadedMedia.delete(oldestKey);
+    if (oldestKey) {
+      uploadedMedia.delete(oldestKey);
+      const oldPath = resolveMediaPath(oldestKey);
+      if (oldPath && fs.existsSync(oldPath)) {
+        try { fs.unlinkSync(oldPath); } catch {}
+      }
+    }
   }
 
   const id = crypto.randomUUID();
+  const mediaPath = resolveMediaPath(id);
+  try {
+    ensureDataDirs();
+    if (mediaPath) fs.writeFileSync(mediaPath, buffer);
+  } catch (err) {
+    console.error("Could not save uploaded media:", err?.message || err);
+  }
   uploadedMedia.set(id, { buffer, mimeType, size: buffer.length, createdAt: Date.now() });
+  savePersistedStore();
 
   res.json({
     id,
@@ -1250,6 +1567,8 @@ app.post("/api/admin/ads", requireAdmin, (req, res) => {
   }
   const ad = { id: nextAdId++, ...payload };
   heroAds.push(ad);
+  savePersistedStore();
+  broadcastEvent("ads:updated");
   res.json(ad);
 });
 
@@ -1262,6 +1581,8 @@ app.put("/api/admin/ads/:id", requireAdmin, (req, res) => {
     return res.status(400).json({ message: "A valid image or video URL is required." });
   }
   heroAds[idx] = updated;
+  savePersistedStore();
+  broadcastEvent("ads:updated");
   res.json(updated);
 });
 
@@ -1270,6 +1591,8 @@ app.delete("/api/admin/ads/:id", requireAdmin, (req, res) => {
   const idx = heroAds.findIndex((a) => a.id === id);
   if (idx === -1) return res.sendStatus(404);
   heroAds.splice(idx, 1);
+  savePersistedStore();
+  broadcastEvent("ads:updated");
   res.sendStatus(204);
 });
 

@@ -219,7 +219,7 @@
     .admin-full { width:100%; margin:0 0 12px; }
     .admin-note { background:#f0f7f2; border:1px solid #cde3d4; color:#1c4b37; font-size:12px; padding:10px 12px; border-radius:10px; margin-bottom:14px; line-height:1.45; }
     .admin-divider { border:0; border-top:1px solid #e2e8f0; margin:16px 0; }
-    .admin-link-toggle { background:none; border:0; color:#087b55; font-size:12px; font-weight:700; cursor:pointer; padding:4px 0; text-decoration:underline; }
+    .admin-link-toggle { background:none; border:0; color:#087b55; font-size:13px; font-weight:700; cursor:pointer; padding:6px 10px; text-decoration:underline; }
     .admin-toolbar { display:flex;justify-content:space-between;align-items:center;margin:12px 0 8px;gap:8px; }
     .admin-product-list { display:grid;gap:8px; margin-bottom:14px; }
     .admin-product { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;background:#f6f8f4;border-radius:12px;border:1px solid #e5ece6; }
@@ -352,7 +352,7 @@
       <div class="form-header">
         <div>
           <h2>Direct Order &amp; Schedule</h2>
-          <p>Your details auto-fill for future convenience. Inquiries route to <strong>sarvathdairy@gmail.com</strong>.</p>
+          <p>Your details auto-fill for future convenience. Inquiries route to <strong id="order-contact-email">sarvathdairy@gmail.com</strong>.</p>
         </div>
         <span class="form-id-pill">Customer ID <span id="form-customer-id">SAR-00000</span></span>
       </div>
@@ -480,10 +480,13 @@
       <div id="admin-login" style="margin-top:14px;">
         <form id="admin-password-box" onsubmit="event.preventDefault(); loginAdminPassword();">
           <label class="field-label" for="admin-password">Admin password</label>
-          <input id="admin-password" class="field-input" type="password" autocomplete="current-password" placeholder="Enter admin password">
+          <div style="position:relative;">
+            <input id="admin-password" class="field-input" type="password" autocomplete="current-password" placeholder="Enter admin password" style="padding-right:64px;">
+            <button type="button" id="admin-pw-toggle" onclick="toggleAdminPasswordVisibility()" style="position:absolute;right:10px;top:9px;background:none;border:0;color:#087b55;font-size:12px;font-weight:700;cursor:pointer;padding:4px 6px;">Show</button>
+          </div>
           <button type="submit" class="submit-btn admin-full">Sign In</button>
         </form>
-        <div id="admin-forgot-wrap" style="text-align:center;">
+        <div id="admin-forgot-wrap" style="text-align:center;margin-top:10px;">
           <button type="button" class="admin-link-toggle" onclick="forgotAdminPassword()">Forgot password?</button>
         </div>
       </div>
@@ -678,6 +681,7 @@
       loadSavedProfile();
       updateCartUI();
       applyRouteFromHash();
+      connectLiveUpdates();
 
       document.getElementById("mobile-menu-btn").addEventListener("click", function () {
         document.getElementById("mobile-menu").classList.toggle("hidden");
@@ -806,12 +810,12 @@
       }));
     }
 
-    async function loadProducts() {
+    async function loadProducts(opts) {
       try {
-        var response = await fetch(API_BASE + "/api/products");
+        var response = await fetch(API_BASE + "/api/products", { cache: "no-store" });
         if (response.ok) {
           var rows = await response.json();
-          if (Array.isArray(rows) && rows.length) {
+          if (Array.isArray(rows)) {
             PRODUCTS = rows.map(function(p) {
               var imgs = [];
               try { imgs = p.imageUrls ? JSON.parse(p.imageUrls) : []; } catch(e) { imgs = []; }
@@ -833,7 +837,7 @@
       render3DShowcase();
       renderProducts();
       populateDropdown();
-      loadPublicSettings();
+      if (!opts || !opts.skipSettings) loadPublicSettings();
     }
 
     function safeUrl(raw) {
@@ -868,30 +872,119 @@
 
     async function loadPublicSettings() {
       try {
-        var r=await fetch(API_BASE+"/api/settings"); if(!r.ok)return;
+        var r=await fetch(API_BASE+"/api/settings", { cache: "no-store" }); if(!r.ok)return;
         var cfg=await r.json();
         var linksEl = document.querySelector(".footer-links");
         if(cfg.phone){var tel=document.getElementById("footer-phone-link");if(tel){tel.href="tel:"+String(cfg.phone).replace(/[^0-9+]/g,"");tel.textContent="Call "+cfg.phone;}}
-        if(cfg.email){var mail=document.getElementById("footer-email-link");if(mail){mail.href="mailto:"+cfg.email;mail.textContent=cfg.email;}}
+        if(cfg.email){
+          var mail=document.getElementById("footer-email-link");if(mail){mail.href="mailto:"+cfg.email;mail.textContent=cfg.email;}
+          var orderMail=document.getElementById("order-contact-email");if(orderMail){orderMail.textContent=cfg.email;}
+        }
         if(cfg.location){var loc=document.querySelector('.site-footer > div p');if(loc)loc.textContent=cfg.location+" · Fresh from our farm to your doorstep";}
         if(cfg.youtubeUrl){var ytHref=safeUrl(cfg.youtubeUrl);var yt=document.getElementById("footer-youtube-btn");if(yt&&ytHref)yt.href=ytHref;}
         var existingWa=document.getElementById("footer-whatsapp-link");if(existingWa)existingWa.remove();
         var waHref=safeUrl(cfg.whatsappUrl);
-        if(waHref&&linksEl){var a=document.createElement("a");a.id="footer-whatsapp-link";a.href=waHref;a.textContent="WhatsApp";a.target="_blank";a.rel="noopener noreferrer";linksEl.insertBefore(a, linksEl.lastElementChild);}
+        if(waHref&&linksEl){var a=document.createElement("a");a.id="footer-whatsapp-link";a.href=waHref;a.textContent="WhatsApp";a.target="_blank";a.rel="noopener noreferrer";linksEl.appendChild(a);}
         var existingApp=document.getElementById("footer-app-link");if(existingApp)existingApp.remove();
         var appHref=safeUrl(cfg.appLink);
-        if(appHref&&linksEl){var a2=document.createElement("a");a2.id="footer-app-link";a2.href=appHref;a2.textContent="Open app";a2.target="_blank";a2.rel="noopener noreferrer";linksEl.insertBefore(a2, linksEl.lastElementChild);}
+        if(appHref&&linksEl){var a2=document.createElement("a");a2.id="footer-app-link";a2.href=appHref;a2.textContent="Open app";a2.target="_blank";a2.rel="noopener noreferrer";linksEl.appendChild(a2);}
         var founder=document.querySelector(".founder-name");if(founder){founder.innerHTML="";founder.append(document.createTextNode(cfg.founderName||"Yashwanth Kumar"));var span=document.createElement("span");span.textContent="Founder, Sarvath";founder.appendChild(span);}
         renderFounderAvatar(cfg.founderPhotoUrl, cfg.founderName);
-        var logoHref=safeUrl(cfg.logoUrl);
-        if(logoHref){var logo=document.querySelector(".brand-logo");if(logo){var img2=document.createElement("img");img2.src=logoHref;img2.alt="Sarvath logo";img2.style="width:40px;height:40px;object-fit:contain;border-radius:12px";logo.replaceWith(img2);}}
+        var logoEl=document.querySelector(".brand-logo");
+        if(logoEl){
+          var logoHref=safeUrl(cfg.logoUrl);
+          if(logoHref){
+            if(logoEl.tagName==="IMG"){
+              if(logoEl.getAttribute("src")!==logoHref)logoEl.src=logoHref;
+            }else{
+              var img2=document.createElement("img");
+              img2.className="brand-logo";
+              img2.src=logoHref;
+              img2.alt="Sarvath logo";
+              img2.style.cssText="width:40px;height:40px;object-fit:contain;border-radius:12px;background:#ffffff;padding:2px";
+              img2.onerror=function(){var fallback=document.createElement("div");fallback.className="brand-logo";fallback.textContent="SD";img2.replaceWith(fallback);};
+              logoEl.replaceWith(img2);
+            }
+          }else if(logoEl.tagName==="IMG"){
+            var defaultLogo=document.createElement("div");
+            defaultLogo.className="brand-logo";
+            defaultLogo.textContent="SD";
+            logoEl.replaceWith(defaultLogo);
+          }
+        }
       } catch(e){console.warn("Site settings not loaded",e);}
+    }
+
+    var liveEventsSource = null;
+    var liveEventsConnectedOnce = false;
+
+    function parseLiveEventData(ev) {
+      try { return JSON.parse((ev && ev.data) || "{}"); } catch (e) { return {}; }
+    }
+
+    function isAdminDashboardOpen() {
+      var dash = document.getElementById("admin-dashboard");
+      return !!(adminToken && dash && !dash.classList.contains("hidden"));
+    }
+
+    function isOrderHistoryOpen() {
+      var modal = document.getElementById("order-history-modal");
+      return !!(modal && !modal.classList.contains("hidden"));
+    }
+
+    function connectLiveUpdates() {
+      if (!window.EventSource || liveEventsSource) return;
+      try {
+        liveEventsSource = new EventSource(API_BASE + "/api/events");
+      } catch (e) {
+        liveEventsSource = null;
+        return;
+      }
+
+      liveEventsSource.addEventListener("sync", function () {
+        if (liveEventsConnectedOnce) {
+          loadProducts({ skipSettings: true });
+          loadPublicSettings();
+          loadHeroAds();
+          if (isOrderHistoryOpen()) loadOrderHistory();
+          if (isAdminDashboardOpen()) loadAdminOrders();
+        }
+        liveEventsConnectedOnce = true;
+      });
+
+      liveEventsSource.addEventListener("products:updated", function () {
+        loadProducts({ skipSettings: true });
+      });
+
+      liveEventsSource.addEventListener("ads:updated", function () {
+        loadHeroAds();
+      });
+
+      liveEventsSource.addEventListener("settings:updated", function () {
+        loadPublicSettings();
+      });
+
+      liveEventsSource.addEventListener("order:updated", function (ev) {
+        var payload = parseLiveEventData(ev);
+        if (payload.customerId && payload.customerId === customerProfile.id && isOrderHistoryOpen()) {
+          loadOrderHistory();
+        }
+        if (isAdminDashboardOpen()) loadAdminOrders();
+      });
+
+      liveEventsSource.addEventListener("orders:updated", function (ev) {
+        var payload = parseLiveEventData(ev);
+        if (payload.customerId && payload.customerId === customerProfile.id && isOrderHistoryOpen()) {
+          loadOrderHistory();
+        }
+        if (isAdminDashboardOpen()) loadAdminOrders();
+      });
     }
 
     /* --- Hero Ads Carousel (Images & Videos) --- */
     async function loadHeroAds() {
       try {
-        var r = await fetch(API_BASE + "/api/ads");
+        var r = await fetch(API_BASE + "/api/ads", { cache: "no-store" });
         if (r.ok) {
           var rows = await r.json();
           heroAds = Array.isArray(rows) ? rows : [];
@@ -1488,66 +1581,71 @@
       localStorage.setItem("sarvath_order_history", JSON.stringify(history));
     }
 
+    async function loadOrderHistory() {
+      var list = document.getElementById("order-history-list");
+      if (!list) return;
+      var history = JSON.parse(localStorage.getItem("sarvath_order_history") || "[]");
+      try {
+        var histResponse = await fetch(API_BASE + "/api/orders/history/" + encodeURIComponent(customerProfile.id), { cache: "no-store" });
+        if (histResponse.ok) {
+          var serverRows = await histResponse.json();
+          history = serverRows.map(function(o) {
+            var parsed=[]; try{parsed=JSON.parse(o.itemsJson||"[]");}catch(e){}
+            return {orderId:o.orderId,totalAmount:o.totalAmount,date:o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-IN") : "",
+              slot:o.deliverySlot,items:parsed.map(function(i){return {productName:i.name,qty:i.quantity,unit:"",price:i.price};}),status:o.status};
+          });
+        }
+      } catch(err) { console.warn("Order history unavailable",err); }
+
+      if (history.length === 0) {
+        list.innerHTML = "";
+        var emptyMsg = document.createElement("p");
+        emptyMsg.style.textAlign = "center";
+        emptyMsg.style.color = "#94a3b8";
+        emptyMsg.style.padding = "32px 0";
+        emptyMsg.textContent = "No previous orders found for Customer ID: " + customerProfile.id;
+        list.appendChild(emptyMsg);
+        return;
+      }
+
+      list.innerHTML = "";
+      for (var i = 0; i < history.length; i++) {
+        var ord = history[i];
+        var itemsText = (ord.items || []).map(function (item) {
+          return item.productName + " (" + item.qty + item.unit + ")";
+        }).join(", ");
+
+        var div = document.createElement("div");
+        div.className = "history-card";
+        var top = document.createElement("div");
+        top.className = "history-card-top";
+        var idSpan = document.createElement("span");
+        idSpan.textContent = "Order ID: " + ord.orderId;
+        var amtSpan = document.createElement("span");
+        amtSpan.style.color = "#059669";
+        amtSpan.textContent = "₹" + Number(ord.totalAmount || 0).toFixed(2);
+        top.append(idSpan, amtSpan);
+
+        var body = document.createElement("div");
+        body.style.color = "#475569";
+        [["Date: ", ord.date], ["Slot: ", ord.slot], ["Items: ", itemsText], ["Status: ", ord.status || "Received"]].forEach(function(pair) {
+          var p = document.createElement("p");
+          var st = document.createElement("strong");
+          st.textContent = pair[0];
+          p.append(st, document.createTextNode(String(pair[1] || "")));
+          body.appendChild(p);
+        });
+        div.append(top, body);
+        list.appendChild(div);
+      }
+    }
+
     async function toggleOrderHistoryModal() {
       var modal = document.getElementById("order-history-modal");
-      var list = document.getElementById("order-history-list");
       modal.classList.toggle("hidden");
 
       if (!modal.classList.contains("hidden")) {
-        var history = JSON.parse(localStorage.getItem("sarvath_order_history") || "[]");
-        try {
-          var histResponse = await fetch(API_BASE + "/api/orders/history/" + encodeURIComponent(customerProfile.id));
-          if (histResponse.ok) {
-            var serverRows = await histResponse.json();
-            history = serverRows.map(function(o) {
-              var parsed=[]; try{parsed=JSON.parse(o.itemsJson||"[]");}catch(e){}
-              return {orderId:o.orderId,totalAmount:o.totalAmount,date:o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-IN") : "",
-                slot:o.deliverySlot,items:parsed.map(function(i){return {productName:i.name,qty:i.quantity,unit:"",price:i.price};}),status:o.status};
-            });
-          }
-        } catch(err) { console.warn("Order history unavailable",err); }
-
-        if (history.length === 0) {
-          list.innerHTML = "";
-          var emptyMsg = document.createElement("p");
-          emptyMsg.style.textAlign = "center";
-          emptyMsg.style.color = "#94a3b8";
-          emptyMsg.style.padding = "32px 0";
-          emptyMsg.textContent = "No previous orders found for Customer ID: " + customerProfile.id;
-          list.appendChild(emptyMsg);
-          return;
-        }
-
-        list.innerHTML = "";
-        for (var i = 0; i < history.length; i++) {
-          var ord = history[i];
-          var itemsText = (ord.items || []).map(function (item) {
-            return item.productName + " (" + item.qty + item.unit + ")";
-          }).join(", ");
-
-          var div = document.createElement("div");
-          div.className = "history-card";
-          var top = document.createElement("div");
-          top.className = "history-card-top";
-          var idSpan = document.createElement("span");
-          idSpan.textContent = "Order ID: " + ord.orderId;
-          var amtSpan = document.createElement("span");
-          amtSpan.style.color = "#059669";
-          amtSpan.textContent = "₹" + Number(ord.totalAmount || 0).toFixed(2);
-          top.append(idSpan, amtSpan);
-
-          var body = document.createElement("div");
-          body.style.color = "#475569";
-          [["Date: ", ord.date], ["Slot: ", ord.slot], ["Items: ", itemsText], ["Status: ", ord.status || "Received"]].forEach(function(pair) {
-            var p = document.createElement("p");
-            var st = document.createElement("strong");
-            st.textContent = pair[0];
-            p.append(st, document.createTextNode(String(pair[1] || "")));
-            body.appendChild(p);
-          });
-          div.append(top, body);
-          list.appendChild(div);
-        }
+        await loadOrderHistory();
       }
     }
 
@@ -1577,21 +1675,34 @@
       return h;
     }
 
+    function toggleAdminPasswordVisibility() {
+      var input = document.getElementById("admin-password");
+      var btn = document.getElementById("admin-pw-toggle");
+      if (!input || !btn) return;
+      var showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.textContent = showing ? "Show" : "Hide";
+    }
+
     function clearAdminSecretInputs() {
       ["admin-password", "admin-setup-password", "admin-setup-confirm"].forEach(function (id) {
         var el = document.getElementById(id);
         if (el) el.value = "";
       });
+      var pw = document.getElementById("admin-password");
+      var btn = document.getElementById("admin-pw-toggle");
+      if (pw) pw.type = "password";
+      if (btn) btn.textContent = "Show";
     }
 
     async function openAdminLogin() {
       document.getElementById("admin-modal").classList.remove("hidden");
       adminMessage("", false);
       try {
-        var r = await fetch(API_BASE + "/api/admin/status", { headers: adminAuthHeaders() });
+        var r = await fetch(API_BASE + "/api/admin/status", { headers: adminAuthHeaders(), cache: "no-store" });
         if (!r.ok) throw new Error("Unable to reach admin service.");
         var status = await r.json();
-        document.getElementById("admin-forgot-wrap").classList.toggle("hidden", Boolean(status.passcodeConfigured));
+        document.getElementById("admin-forgot-wrap").classList.remove("hidden");
         if (status.authenticated) {
           showAdminView("dashboard");
           await loadAdminProducts();
@@ -1648,8 +1759,9 @@
     }
 
     async function loginAdminPassword() {
-      var password = document.getElementById("admin-password").value;
-      if (!password) { adminMessage("Please enter the admin password.", true); return; }
+      var pwInput = document.getElementById("admin-password");
+      var password = pwInput.value;
+      if (!password) { adminMessage("Please enter the admin password.", true); pwInput.focus(); return; }
       try {
         var r = await fetch(API_BASE + "/api/admin/login", {
           method: "POST",
@@ -1657,7 +1769,13 @@
           body: JSON.stringify({ password: password })
         });
         var d = await r.json();
-        if (!r.ok) throw new Error(d.message || "Sign-in failed.");
+        if (!r.ok) {
+          if (r.status === 401 && pwInput) {
+            pwInput.focus();
+            pwInput.select();
+          }
+          throw new Error(d.message || "Sign-in failed.");
+        }
         adminToken = d.token;
         clearAdminSecretInputs();
         showAdminView("dashboard");
@@ -1918,7 +2036,7 @@
     async function loadAdminOrders() {
       var el = document.getElementById("admin-order-list");
       if (!el) return;
-      var r = await fetch(API_BASE + "/api/admin/orders", { headers: adminAuthHeaders() });
+      var r = await fetch(API_BASE + "/api/admin/orders", { headers: adminAuthHeaders(), cache: "no-store" });
       if (!r.ok) return;
       var rows = await r.json();
       el.innerHTML = "";
