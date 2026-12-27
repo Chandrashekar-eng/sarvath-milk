@@ -2,16 +2,36 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import nodemailer from "nodemailer";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "sarvathdairy@gmail.com").trim();
+const APP_URL = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "sarvathdairy@gmail.com").trim().toLowerCase();
 const ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || "").trim();
-const SMTP_CONFIGURED = Boolean(process.env.MAIL_USERNAME && process.env.MAIL_PASSWORD);
-const BREVO_API_KEY = process.env.BREVO_API_KEY || "";
+const BREVO_API_KEY = (process.env.BREVO_API_KEY || "").trim();
+const BREVO_SENDER_EMAIL = (process.env.BREVO_SENDER_EMAIL || ADMIN_EMAIL).trim();
+const MAIL_USERNAME = (process.env.MAIL_USERNAME || "").trim();
+const MAIL_PASSWORD = (process.env.MAIL_PASSWORD || "").trim();
+const GMAIL_SMTP_CONFIGURED = Boolean(MAIL_USERNAME && MAIL_PASSWORD);
+const EMAIL_VERIFICATION_AVAILABLE = Boolean(BREVO_API_KEY || GMAIL_SMTP_CONFIGURED);
+const GMAIL_INBOX_URL = "https://mail.google.com/mail/u/0/#inbox";
+const SESSION_MAX_AGE_MS = 8 * 60 * 60 * 1000;
+const SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
+const MAX_ACTIVE_SESSIONS = 10;
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 5;
+const AUTH_LOCKOUT_MS = 15 * 60 * 1000;
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_COOLDOWN_MS = 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const CONFIRM_TTL_MS = 10 * 60 * 1000;
+const MAX_PENDING_CONFIRMS = 20;
+const MIN_ADMIN_PASSWORD_LEN = 10;
+const MAX_ADMIN_PASSWORD_LEN = 128;
 
 const ALLOWED_ORDER_STATUSES = [
   "RECEIVED",
@@ -116,9 +136,13 @@ const ALLOWED_VIDEO_TYPES = new Set(["video/mp4", "video/webm", "video/quicktime
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 18 * 1024 * 1024;
 
-// In-memory OTP codes, sessions, and first-run admin password hash
-const adminCodes = new Map();
-const adminSessions = new Map();
+// In-memory OTP codes, pending email confirmation links, hashed sessions, rate limiter state, and first-run admin password hash
+const adminCodes = new Map(); // purpose ("login" | "setup") -> { codeHash, expiresAt, attempts, sentAt }
+const pendingConfirmations = new Map(); // sha256(emailToken) -> { purpose, pollHash, pendingPasswordHash, expiresAt, sentAt }
+const confirmationPollStates = new Map(); // sha256(pollToken) -> { purpose, status, token, expiresAt, message }
+const confirmEmailCooldowns = new Map(); // purpose -> lastSentAtMs
+const adminSessions = new Map(); // sha256(token) -> { createdAt, lastSeenAt, expiresAt }
+const authAttempts = new Map(); // key -> { count, windowStart, lockedUntil }
 let adminPasswordHash = null; // format: "saltHex:scryptHex"
 
 // --- Helpers ---
@@ -221,48 +245,327 @@ function normalizeAdPayload(body, existing = null) {
   };
 }
 
+function sha256Buf(value) {
+  return crypto.createHash("sha256").update(String(value)).digest();
+}
+
+function timingSafeEqualStr(a, b) {
+  return crypto.timingSafeEqual(sha256Buf(a), sha256Buf(b));
+}
+
+function hashSessionToken(token) {
+  return crypto.createHash("sha256").update(String(token)).digest("hex");
+}
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(String(password), salt, 64).toString("hex");
+  const derived = crypto.scryptSync(String(password), salt, 64, { N: 16384 }).toString("hex");
   return `${salt}:${derived}`;
 }
 
 function verifyPasswordHash(password, stored) {
-  if (!stored || !stored.includes(":")) return false;
+  if (!stored || !stored.includes(":") || typeof password !== "string" || password.length > MAX_ADMIN_PASSWORD_LEN) {
+    return false;
+  }
   const [salt, hexHash] = stored.split(":");
-  const derived = crypto.scryptSync(String(password), salt, 64);
+  const derived = crypto.scryptSync(password, salt, 64, { N: 16384 });
   const expected = Buffer.from(hexHash, "hex");
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
 }
 
 function verifyEnvPasscode(supplied) {
-  if (!ADMIN_PASSCODE) return false;
-  const a = crypto.createHash("sha256").update(String(supplied)).digest();
-  const b = crypto.createHash("sha256").update(ADMIN_PASSCODE).digest();
-  return crypto.timingSafeEqual(a, b);
+  if (!ADMIN_PASSCODE || typeof supplied !== "string" || supplied.length > MAX_ADMIN_PASSWORD_LEN) {
+    return false;
+  }
+  return timingSafeEqualStr(supplied, ADMIN_PASSCODE);
+}
+
+function isStrongPassword(password) {
+  if (typeof password !== "string") return false;
+  if (password.length < MIN_ADMIN_PASSWORD_LEN || password.length > MAX_ADMIN_PASSWORD_LEN) return false;
+  return /[a-zA-Z]/.test(password) && /\d/.test(password);
 }
 
 function isBlank(value) {
   return value === undefined || value === null || String(value).trim().length === 0;
 }
 
+function pruneExpiredSessions() {
+  const now = Date.now();
+  for (const [tokenHash, session] of adminSessions.entries()) {
+    if (!session || now > session.expiresAt || now - session.lastSeenAt > SESSION_IDLE_MS) {
+      adminSessions.delete(tokenHash);
+    }
+  }
+}
+
+function createAdminSession() {
+  pruneExpiredSessions();
+  while (adminSessions.size >= MAX_ACTIVE_SESSIONS) {
+    const oldestKey = adminSessions.keys().next().value;
+    if (oldestKey) adminSessions.delete(oldestKey);
+    else break;
+  }
+  const token = crypto.randomBytes(32).toString("hex");
+  const now = Date.now();
+  adminSessions.set(hashSessionToken(token), {
+    createdAt: now,
+    lastSeenAt: now,
+    expiresAt: now + SESSION_MAX_AGE_MS,
+  });
+  return token;
+}
+
+function extractAdminToken(req) {
+  const authHeader = req.get("Authorization") || "";
+  if (authHeader.startsWith("Bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  return (req.get("X-Admin-Token") || "").trim();
+}
+
 function isValidAdminToken(token) {
-  if (!token || typeof token !== "string") return false;
-  const expiry = adminSessions.get(token);
-  if (!expiry || Date.now() > expiry) {
-    adminSessions.delete(token);
+  if (!token || typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) return false;
+  const tokenHash = hashSessionToken(token);
+  const session = adminSessions.get(tokenHash);
+  const now = Date.now();
+  if (!session || now > session.expiresAt || now - session.lastSeenAt > SESSION_IDLE_MS) {
+    adminSessions.delete(tokenHash);
     return false;
   }
+  session.lastSeenAt = now;
   return true;
 }
 
 function requireAdmin(req, res, next) {
-  const token = req.get("X-Admin-Token");
+  const token = extractAdminToken(req);
   if (!isValidAdminToken(token)) {
-    return res.status(401).json({ message: "Admin session expired." });
+    return res.status(401).json({ message: "Admin session expired. Please sign in again." });
   }
   next();
+}
+
+function getRateKey(req, bucket) {
+  return `${bucket}:${req.ip || "unknown"}`;
+}
+
+function checkRateLimit(req, bucket) {
+  const now = Date.now();
+  if (authAttempts.size > 500) {
+    for (const [k, v] of authAttempts.entries()) {
+      if (now > v.lockedUntil && now - v.windowStart > AUTH_WINDOW_MS) {
+        authAttempts.delete(k);
+      }
+    }
+  }
+  const key = getRateKey(req, bucket);
+  const entry = authAttempts.get(key);
+  if (!entry) return { blocked: false, retryAfterSec: 0 };
+  if (entry.lockedUntil && now < entry.lockedUntil) {
+    return { blocked: true, retryAfterSec: Math.ceil((entry.lockedUntil - now) / 1000) };
+  }
+  if (now - entry.windowStart > AUTH_WINDOW_MS) {
+    authAttempts.delete(key);
+    return { blocked: false, retryAfterSec: 0 };
+  }
+  return { blocked: false, retryAfterSec: 0 };
+}
+
+function recordAuthFailure(req, bucket) {
+  const now = Date.now();
+  const key = getRateKey(req, bucket);
+  const entry = authAttempts.get(key);
+  if (!entry || now - entry.windowStart > AUTH_WINDOW_MS) {
+    authAttempts.set(key, { count: 1, windowStart: now, lockedUntil: 0 });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= AUTH_MAX_ATTEMPTS) {
+    entry.lockedUntil = now + AUTH_LOCKOUT_MS;
+  }
+}
+
+function clearAuthFailures(req, bucket) {
+  authAttempts.delete(getRateKey(req, bucket));
+}
+
+function sendRateLimited(res, retryAfterSec) {
+  res.setHeader("Retry-After", String(Math.max(1, retryAfterSec)));
+  return res.status(429).json({
+    message: "Too many failed attempts. Access temporarily paused for security. Please try again later.",
+  });
+}
+
+let smtpTransporter = null;
+function getSmtpTransporter() {
+  if (!GMAIL_SMTP_CONFIGURED) return null;
+  if (!smtpTransporter) {
+    smtpTransporter = nodemailer.createTransport({
+      service: "gmail",
+      auth: {
+        user: MAIL_USERNAME,
+        pass: MAIL_PASSWORD,
+      },
+    });
+  }
+  return smtpTransporter;
+}
+
+async function deliverAdminEmail({ subject, htmlContent }) {
+  if (BREVO_API_KEY) {
+    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sender: { name: "Sarvath Dairy Security", email: BREVO_SENDER_EMAIL },
+        to: [{ email: ADMIN_EMAIL, name: "Sarvath Admin" }],
+        subject,
+        htmlContent,
+      }),
+    });
+    if (!resp.ok) {
+      let errInfo = "";
+      try {
+        const body = await resp.json();
+        errInfo = String(body?.code || body?.message || "").slice(0, 140);
+      } catch {
+        errInfo = "";
+      }
+      console.error(`Brevo admin email failed (HTTP ${resp.status})${errInfo ? ": " + errInfo : ""}`);
+      return false;
+    }
+    return true;
+  }
+  const transporter = getSmtpTransporter();
+  if (!transporter) return false;
+  await transporter.sendMail({
+    from: `"Sarvath Dairy Security" <${MAIL_USERNAME}>`,
+    to: ADMIN_EMAIL,
+    subject,
+    html: htmlContent,
+  });
+  return true;
+}
+
+function buildConfirmBaseUrl(req) {
+  if (APP_URL) {
+    try {
+      const parsed = new URL(APP_URL);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through to request-derived host check
+    }
+  }
+  const rawHost = String(req.get("X-Forwarded-Host") || req.get("Host") || "").split(",")[0].trim();
+  if (!/^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost)) {
+    return `http://127.0.0.1:${PORT}`;
+  }
+  const isLocal = rawHost.startsWith("localhost") || rawHost.startsWith("127.0.0.1");
+  const rawProto = String(req.get("X-Forwarded-Proto") || req.protocol || "").split(",")[0].trim().toLowerCase();
+  const proto = rawProto === "https" || rawProto === "http" ? rawProto : isLocal ? "http" : "https";
+  return `${proto}://${rawHost}`;
+}
+
+function prunePendingConfirmations() {
+  const now = Date.now();
+  for (const [k, v] of pendingConfirmations.entries()) {
+    if (!v || now > v.expiresAt) pendingConfirmations.delete(k);
+  }
+  while (pendingConfirmations.size >= MAX_PENDING_CONFIRMS) {
+    const oldest = pendingConfirmations.keys().next().value;
+    if (oldest) pendingConfirmations.delete(oldest);
+    else break;
+  }
+}
+
+function renderResetPasswordHtml({ title, heading, message, formToken = "", error = "", isSuccess = false }) {
+  const accent = isSuccess ? "#087b55" : formToken ? "#174f3a" : "#b42318";
+  const errBlock = error
+    ? `<p style="margin:12px 0 0;padding:10px 12px;border-radius:10px;background:#fef3f2;color:#b42318;font-size:13px;font-weight:600;">${escapeHtml(error)}</p>`
+    : "";
+  const formBlock = formToken
+    ? `<form method="POST" action="/api/admin/reset-password" style="margin-top:18px;text-align:left;">
+         <input type="hidden" name="token" value="${escapeHtml(formToken)}">
+         <label style="display:block;font-size:12px;font-weight:700;color:#334155;margin:10px 0 4px;">New password</label>
+         <input name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="128" placeholder="10+ characters, letters &amp; numbers" style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:10px;border:1px solid #cbd5e1;font-size:14px;">
+         <label style="display:block;font-size:12px;font-weight:700;color:#334155;margin:12px 0 4px;">Confirm new password</label>
+         <input name="confirmPassword" type="password" autocomplete="new-password" required minlength="10" maxlength="128" placeholder="Re-enter new password" style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:10px;border:1px solid #cbd5e1;font-size:14px;">
+         <button type="submit" style="width:100%;margin-top:16px;background:#087b55;color:#fff;border:0;border-radius:12px;padding:13px 20px;font-size:15px;font-weight:700;cursor:pointer;">Save New Password</button>
+       </form>`
+    : "";
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(title)}</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#f4f7f1;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#142b22;">
+  <div style="width:100%;max-width:440px;background:#fff;border:1px solid #d9e5dc;border-radius:20px;padding:32px;text-align:center;box-shadow:0 16px 36px rgba(18,77,58,.1);">
+    <div style="width:48px;height:48px;border-radius:14px;background:${accent};color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:20px;margin-bottom:14px;">S</div>
+    <h1 style="margin:0 0 10px;font-size:22px;color:${accent};">${escapeHtml(heading)}</h1>
+    <p style="margin:0;font-size:14px;line-height:1.55;color:#4f6356;">${escapeHtml(message)}</p>
+    ${errBlock}
+    ${formBlock}
+  </div>
+</body>
+</html>`;
+}
+
+async function sendAdminVerificationEmail(code, purpose) {
+  if (!EMAIL_VERIFICATION_AVAILABLE) return false;
+  const isSetup = purpose === "setup";
+  const subject = isSetup
+    ? "Sarvath Dairy Admin Setup Verification Code"
+    : "Sarvath Dairy Admin Sign-In Code";
+  const heading = isSetup ? "Verify Admin Setup" : "Admin Sign-In Verification";
+  const htmlContent = `
+    <div style="font-family: Arial, sans-serif; max-width: 520px; margin: auto; border: 1px solid #e0e0e0; padding: 24px; border-radius: 10px;">
+      <h2 style="color: #174f3a; margin-top: 0;">${heading}</h2>
+      <p>Use this one-time verification code to continue:</p>
+      <div style="font-size: 28px; font-weight: 800; letter-spacing: 6px; padding: 14px; text-align: center; background: #eef6f0; color: #124d3a; border-radius: 8px;">${escapeHtml(code)}</div>
+      <p style="font-size: 13px; color: #4f6356; margin-top: 16px;">This code expires in 10 minutes and can only be used once. If you did not request this, you can safely ignore this email.</p>
+    </div>
+  `;
+  return deliverAdminEmail({ subject, htmlContent });
+}
+
+function verifyOtpCode(purpose, supplied) {
+  const entry = adminCodes.get(purpose);
+  if (!entry) return false;
+  if (Date.now() > entry.expiresAt) {
+    adminCodes.delete(purpose);
+    return false;
+  }
+  const cleanCode = String(supplied || "").trim();
+  if (!/^\d{6}$/.test(cleanCode)) {
+    entry.attempts += 1;
+    if (entry.attempts >= OTP_MAX_ATTEMPTS) adminCodes.delete(purpose);
+    return false;
+  }
+  const match =
+    /^[0-9a-f]{64}$/.test(entry.codeHash) &&
+    crypto.timingSafeEqual(sha256Buf(cleanCode), Buffer.from(entry.codeHash, "hex"));
+  if (!match) {
+    entry.attempts += 1;
+    if (entry.attempts >= OTP_MAX_ATTEMPTS) adminCodes.delete(purpose);
+    return false;
+  }
+  adminCodes.delete(purpose);
+  return true;
+}
+
+function matchesBuiltInAdminEmail(supplied) {
+  if (supplied === undefined || supplied === null || String(supplied).trim() === "") {
+    return true;
+  }
+  return timingSafeEqualStr(String(supplied).trim().toLowerCase(), ADMIN_EMAIL);
 }
 
 function normalizeProductPayload(body, existing = null) {
@@ -348,7 +651,7 @@ async function sendOrderConfirmationEmail(orderRequest, orderId) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        sender: { name: "Sarvath Dairy", email: ADMIN_EMAIL },
+        sender: { name: "Sarvath Dairy", email: BREVO_SENDER_EMAIL },
         to: [{ email: orderRequest.customerEmail, name: orderRequest.customerName }],
         subject: `Sarvath Dairy Order Confirmed (#${orderId})`,
         htmlContent,
@@ -366,7 +669,7 @@ async function sendOrderConfirmationEmail(orderRequest, orderId) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        sender: { name: "Sarvath Dairy Orders", email: ADMIN_EMAIL },
+        sender: { name: "Sarvath Dairy Orders", email: BREVO_SENDER_EMAIL },
         to: [{ email: ADMIN_EMAIL, name: "Sarvath Admin" }],
         subject: `NEW ORDER RECEIVED #${orderId} (${orderRequest.customerName})`,
         htmlContent,
@@ -384,10 +687,29 @@ function sendInquiryNotifications(inquiry) {
 
 // --- Express App ---
 const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+
+// Baseline HTTP security headers (iframe-safe: no X-Frame-Options)
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("X-DNS-Prefetch-Control", "off");
+  if (req.path.startsWith("/api/admin")) {
+    res.setHeader("Cache-Control", "no-store");
+  }
+  next();
+});
+
 const defaultJson = express.json({ limit: "1mb" });
 const uploadJson = express.json({ limit: "26mb" });
+const confirmForm = express.urlencoded({ extended: false, limit: "16kb" });
 app.use((req, res, next) => {
   if (req.path === "/api/admin/upload") return uploadJson(req, res, next);
+  if (req.path === "/api/admin/reset-password" && req.is("application/x-www-form-urlencoded")) {
+    return confirmForm(req, res, next);
+  }
   return defaultJson(req, res, next);
 });
 
@@ -405,14 +727,16 @@ app.use((req, res, next) => {
       if (host && originHost === host) {
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Vary", "Origin");
+      } else {
+        return res.status(403).json({ message: "Cross-origin admin request blocked." });
       }
     } catch {
-      // ignore invalid origin
+      return res.status(403).json({ message: "Invalid request origin." });
     }
   }
 
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type,X-Admin-Token");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Admin-Token");
   if (req.method === "OPTIONS") {
     return res.sendStatus(204);
   }
@@ -542,93 +866,262 @@ app.get("/api/orders/history/:customerId", (req, res) => {
 
 // --- Admin Endpoints (AdminController) ---
 app.get("/api/admin/status", (req, res) => {
-  const token = req.get("X-Admin-Token");
+  const token = extractAdminToken(req);
   const setupRequired = !ADMIN_PASSCODE && !adminPasswordHash;
   res.json({
     setupRequired,
     passcodeConfigured: Boolean(ADMIN_PASSCODE),
-    emailOtpAvailable: SMTP_CONFIGURED,
+    emailResetAvailable: EMAIL_VERIFICATION_AVAILABLE,
+    gmailUrl: GMAIL_INBOX_URL,
     authenticated: isValidAdminToken(token),
   });
 });
 
 app.post("/api/admin/setup", (req, res) => {
+  const limit = checkRateLimit(req, "admin-auth");
+  if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
+
   if (ADMIN_PASSCODE || adminPasswordHash) {
     return res.status(403).json({ message: "Admin setup has already been completed." });
   }
-  const email = String(req.body?.email || "").trim();
+  if (!matchesBuiltInAdminEmail(req.body?.email)) {
+    recordAuthFailure(req, "admin-auth");
+    return res.status(401).json({ message: "Unable to verify admin request." });
+  }
   const password = String(req.body?.password || "");
-  if (!email || email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
-    return res.status(401).json({ message: "Admin email does not match the configured store account." });
-  }
-  if (password.length < 6) {
-    return res.status(400).json({ message: "Please choose a password of at least 6 characters." });
-  }
-  adminPasswordHash = hashPassword(password);
-  const token = crypto.randomUUID();
-  adminSessions.set(token, Date.now() + 8 * 60 * 60 * 1000);
-  res.json({ token, expiresIn: 28800, message: "Admin password created and signed in." });
-});
-
-app.post("/api/admin/login", (req, res) => {
-  const email = String(req.body?.email || "").trim();
-  const password = String(req.body?.password || "");
-  if (!email || email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
-    return res.status(401).json({ message: "Admin account not recognized." });
-  }
-  if (!ADMIN_PASSCODE && !adminPasswordHash) {
-    return res.status(409).json({ message: "Admin password is not set up yet. Please complete first-run setup." });
-  }
-  const valid = ADMIN_PASSCODE
-    ? verifyEnvPasscode(password)
-    : verifyPasswordHash(password, adminPasswordHash);
-  if (!valid) {
-    return res.status(401).json({ message: "Incorrect admin password." });
-  }
-  const token = crypto.randomUUID();
-  adminSessions.set(token, Date.now() + 8 * 60 * 60 * 1000);
-  res.json({ token, expiresIn: 28800 });
-});
-
-app.post("/api/admin/request-code", (req, res) => {
-  const email = String(req.body?.email || "").trim();
-  if (!email || email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
-    return res.status(401).json({ message: "Admin account not recognized." });
-  }
-
-  if (!SMTP_CONFIGURED) {
-    return res.status(503).json({
-      message: "Email OTP delivery is not configured on this server. Please sign in with your admin password.",
+  if (!isStrongPassword(password)) {
+    return res.status(400).json({
+      message: "Password must be at least 10 characters and include both letters and numbers.",
     });
   }
 
-  const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
-  adminCodes.set(ADMIN_EMAIL, {
-    code,
-    expiresAt: Date.now() + 10 * 60 * 1000,
-  });
-
-  console.log(`[ADMIN OTP] Generated sign-in code for ${ADMIN_EMAIL}.`);
+  adminPasswordHash = hashPassword(password);
+  clearAuthFailures(req, "admin-auth");
+  const token = createAdminSession();
   return res.json({
-    message: "A one-time sign-in code has been sent to the admin email.",
+    token,
+    expiresIn: Math.floor(SESSION_MAX_AGE_MS / 1000),
+    message: "Admin password saved and signed in.",
   });
 });
 
-app.post("/api/admin/verify-code", (req, res) => {
-  const entry = adminCodes.get(ADMIN_EMAIL);
-  const supplied = String(req.body?.code || "").trim();
-  if (!entry || Date.now() > entry.expiresAt || entry.code !== supplied) {
-    return res.status(401).json({ message: "Invalid or expired sign-in code." });
+app.post("/api/admin/login", (req, res) => {
+  const limit = checkRateLimit(req, "admin-auth");
+  if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
+
+  if (!ADMIN_PASSCODE && !adminPasswordHash) {
+    return res.status(409).json({ message: "Admin password is not set up yet. Please set it first." });
   }
-  adminCodes.delete(ADMIN_EMAIL);
-  const token = crypto.randomUUID();
-  adminSessions.set(token, Date.now() + 8 * 60 * 60 * 1000);
-  res.json({ token, expiresIn: 28800 });
+  const emailOk = matchesBuiltInAdminEmail(req.body?.email);
+  const password = req.body?.password;
+  const passwordOk =
+    typeof password === "string" &&
+    (ADMIN_PASSCODE
+      ? verifyEnvPasscode(password)
+      : verifyPasswordHash(password, adminPasswordHash));
+
+  if (!emailOk || !passwordOk) {
+    recordAuthFailure(req, "admin-auth");
+    return res.status(401).json({ message: "Invalid admin password." });
+  }
+
+  clearAuthFailures(req, "admin-auth");
+  const token = createAdminSession();
+  return res.json({ token, expiresIn: Math.floor(SESSION_MAX_AGE_MS / 1000) });
+});
+
+app.post("/api/admin/forgot-password", async (req, res) => {
+  const limit = checkRateLimit(req, "admin-reset");
+  if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
+
+  if (ADMIN_PASSCODE) {
+    return res.status(400).json({
+      message: "Your admin password is managed by the ADMIN_PASSCODE secret in Settings -> Secrets. Update it there to change it.",
+    });
+  }
+  if (!EMAIL_VERIFICATION_AVAILABLE) {
+    return res.status(503).json({
+      message: "Add BREVO_API_KEY in Settings -> Secrets to enable password reset emails to your admin Gmail.",
+    });
+  }
+
+  prunePendingConfirmations();
+  const lastSent = confirmEmailCooldowns.get("reset") || 0;
+  if (Date.now() - lastSent < OTP_COOLDOWN_MS) {
+    const waitSec = Math.ceil((OTP_COOLDOWN_MS - (Date.now() - lastSent)) / 1000);
+    return res.status(429).json({
+      message: `Please wait ${waitSec}s before requesting another password reset email.`,
+    });
+  }
+
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  const tokenHash = hashSessionToken(rawToken);
+  const resetUrl = `${buildConfirmBaseUrl(req)}/api/admin/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+  pendingConfirmations.set(tokenHash, {
+    purpose: "reset",
+    expiresAt: Date.now() + CONFIRM_TTL_MS,
+    sentAt: Date.now(),
+  });
+
+  const htmlContent = `
+    <div style="font-family: Arial, sans-serif; max-width: 520px; margin: auto; border: 1px solid #d9e5dc; padding: 28px; border-radius: 14px; background: #ffffff;">
+      <h2 style="color: #174f3a; margin-top: 0;">Reset Sarvath Admin Password</h2>
+      <p style="color: #2f4338; line-height: 1.55;">Someone clicked <strong>Forgot password?</strong> on Sarvath Dairy Admin. Click the button below to choose a new admin password.</p>
+      <div style="text-align: center; margin: 24px 0;">
+        <a href="${escapeHtml(resetUrl)}" style="display: inline-block; background: #087b55; color: #ffffff; text-decoration: none; font-weight: 700; padding: 14px 24px; border-radius: 10px; font-size: 15px;">Reset Admin Password</a>
+      </div>
+      <p style="font-size: 12px; color: #5b6d62; line-height: 1.5;">This link expires in 10 minutes and works only once. If you did not request a password reset, you can safely ignore this email.</p>
+    </div>
+  `;
+
+  try {
+    const sent = await deliverAdminEmail({
+      subject: "Reset Your Sarvath Dairy Admin Password",
+      htmlContent,
+    });
+    if (!sent) {
+      pendingConfirmations.delete(tokenHash);
+      return res.status(502).json({ message: "Could not deliver reset email. Please verify BREVO_API_KEY and sender email." });
+    }
+  } catch (err) {
+    pendingConfirmations.delete(tokenHash);
+    console.error("Admin reset email error:", err?.message || err);
+    return res.status(502).json({ message: "Could not deliver reset email. Please check your email settings." });
+  }
+
+  confirmEmailCooldowns.set("reset", Date.now());
+  return res.json({
+    gmailUrl: GMAIL_INBOX_URL,
+    message: "Password reset link sent to your built-in admin Gmail. Open Gmail to set a new password.",
+  });
+});
+
+app.get("/api/admin/reset-password", (req, res) => {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+  const limit = checkRateLimit(req, "admin-reset");
+  if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
+
+  prunePendingConfirmations();
+  const rawToken = String(req.query?.token || "").trim();
+  if (!/^[0-9a-f]{64}$/.test(rawToken)) {
+    return res.status(400).send(
+      renderResetPasswordHtml({
+        title: "Invalid Link - Sarvath Admin",
+        heading: "Invalid Reset Link",
+        message: "This password reset link is invalid. Please request a new one using Forgot password.",
+      })
+    );
+  }
+  const entry = pendingConfirmations.get(hashSessionToken(rawToken));
+  if (!entry || entry.purpose !== "reset" || Date.now() > entry.expiresAt) {
+    pendingConfirmations.delete(hashSessionToken(rawToken));
+    return res.status(410).send(
+      renderResetPasswordHtml({
+        title: "Link Expired - Sarvath Admin",
+        heading: "Reset Link Expired",
+        message: "This link has expired or was already used. Please request a new one using Forgot password.",
+      })
+    );
+  }
+  return res.status(200).send(
+    renderResetPasswordHtml({
+      title: "Set New Admin Password - Sarvath Admin",
+      heading: "Set New Admin Password",
+      message: "Choose a strong new password (at least 10 characters with letters and numbers). All older sessions will be signed out.",
+      formToken: rawToken,
+    })
+  );
+});
+
+app.post("/api/admin/reset-password", (req, res) => {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+  const limit = checkRateLimit(req, "admin-reset");
+  if (limit.blocked) return sendRateLimited(res, limit.retryAfterSec);
+
+  prunePendingConfirmations();
+  if (ADMIN_PASSCODE) {
+    return res.status(409).send(
+      renderResetPasswordHtml({
+        title: "Password Locked - Sarvath Admin",
+        heading: "Password Locked by Secret",
+        message: "Your admin password is set via ADMIN_PASSCODE in Settings -> Secrets. Update it there.",
+      })
+    );
+  }
+
+  const rawToken = String(req.body?.token || "").trim();
+  if (!/^[0-9a-f]{64}$/.test(rawToken)) {
+    recordAuthFailure(req, "admin-reset");
+    return res.status(400).send(
+      renderResetPasswordHtml({
+        title: "Invalid Link - Sarvath Admin",
+        heading: "Invalid Reset Link",
+        message: "This password reset link is invalid.",
+      })
+    );
+  }
+
+  const tokenHash = hashSessionToken(rawToken);
+  const entry = pendingConfirmations.get(tokenHash);
+  if (!entry || entry.purpose !== "reset" || Date.now() > entry.expiresAt) {
+    pendingConfirmations.delete(tokenHash);
+    recordAuthFailure(req, "admin-reset");
+    return res.status(410).send(
+      renderResetPasswordHtml({
+        title: "Link Expired - Sarvath Admin",
+        heading: "Reset Link Expired",
+        message: "This link has expired or was already used. Please request a new one.",
+      })
+    );
+  }
+
+  const password = String(req.body?.password || "");
+  const confirmPassword = String(req.body?.confirmPassword || "");
+  if (!isStrongPassword(password)) {
+    return res.status(400).send(
+      renderResetPasswordHtml({
+        title: "Set New Admin Password - Sarvath Admin",
+        heading: "Set New Admin Password",
+        message: "Choose a strong new password (at least 10 characters with letters and numbers).",
+        formToken: rawToken,
+        error: "Password must be at least 10 characters and include both letters and numbers.",
+      })
+    );
+  }
+  if (password !== confirmPassword) {
+    return res.status(400).send(
+      renderResetPasswordHtml({
+        title: "Set New Admin Password - Sarvath Admin",
+        heading: "Set New Admin Password",
+        message: "Choose a strong new password (at least 10 characters with letters and numbers).",
+        formToken: rawToken,
+        error: "Passwords do not match. Please try again.",
+      })
+    );
+  }
+
+  pendingConfirmations.delete(tokenHash);
+  adminPasswordHash = hashPassword(password);
+  adminSessions.clear();
+  clearAuthFailures(req, "admin-reset");
+  clearAuthFailures(req, "admin-auth");
+
+  return res.status(200).send(
+    renderResetPasswordHtml({
+      title: "Password Updated - Sarvath Admin",
+      heading: "Password Updated",
+      message: "Your new admin password is saved and older sessions were signed out. Return to Sarvath Dairy and sign in with your new password.",
+      isSuccess: true,
+    })
+  );
 });
 
 app.post("/api/admin/logout", (req, res) => {
-  const token = req.get("X-Admin-Token");
-  if (token) adminSessions.delete(token);
+  const token = extractAdminToken(req);
+  if (token) adminSessions.delete(hashSessionToken(token));
   res.json({ message: "Signed out." });
 });
 

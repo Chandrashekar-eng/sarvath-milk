@@ -458,46 +458,45 @@
     <div class="footer-links">
       <a id="footer-phone-link" href="tel:9618965566">Call 9618965566</a>
       <a id="footer-email-link" href="mailto:sarvathdairy@gmail.com">sarvathdairy@gmail.com</a>
-      <button type="button" onclick="openAdminLogin()">Admin</button>
     </div>
-    <p class="copyright">© <span id="year-now"></span> Sarvath Dairy. All rights reserved.</p>
+    <p id="footer-copyright" class="copyright" style="user-select:none;-webkit-user-select:none;">© <span id="year-now"></span> Sarvath Dairy. All rights reserved.</p>
   </footer>
 
   <div id="admin-modal" class="overlay modal-center hidden">
     <div class="modal-panel admin-panel">
-      <div class="panel-header"><div><h3>Sarvath Admin</h3><p class="muted">Private store management</p></div><button type="button" class="close-x" onclick="closeAdmin()">×</button></div>
+      <div class="panel-header"><div><h3>Sarvath Admin</h3><p class="muted">Authorized store owner access</p></div><button type="button" class="close-x" onclick="closeAdmin()">×</button></div>
 
       <div id="admin-setup" class="hidden" style="margin-top:14px;">
-        <div class="admin-note">First-time setup: enter your store admin email and create a password (at least 6 characters) to unlock the admin dashboard.</div>
-        <label class="field-label" for="admin-setup-email">Admin email</label>
-        <input id="admin-setup-email" class="field-input" type="email" autocomplete="username" placeholder="Enter admin email">
-        <label class="field-label" for="admin-setup-password">Create password</label>
-        <input id="admin-setup-password" class="field-input" type="password" autocomplete="new-password" placeholder="At least 6 characters">
-        <label class="field-label" for="admin-setup-confirm">Confirm password</label>
-        <input id="admin-setup-confirm" class="field-input" type="password" autocomplete="new-password" placeholder="Re-enter password">
-        <button type="button" class="submit-btn admin-full" onclick="setupAdminPassword()">Create Password &amp; Sign In</button>
+        <div class="admin-note">First-time setup: create a strong admin password (at least 10 characters with letters and numbers). Once saved, the password can only be changed via <strong>Forgot password?</strong> email reset.</div>
+        <form onsubmit="event.preventDefault(); setupAdminPassword();">
+          <label class="field-label" for="admin-setup-password">Create password</label>
+          <input id="admin-setup-password" class="field-input" type="password" autocomplete="new-password" minlength="10" placeholder="At least 10 characters (letters &amp; numbers)">
+          <label class="field-label" for="admin-setup-confirm">Confirm password</label>
+          <input id="admin-setup-confirm" class="field-input" type="password" autocomplete="new-password" minlength="10" placeholder="Re-enter password">
+          <button type="submit" class="submit-btn admin-full">Save Password &amp; Sign In</button>
+        </form>
       </div>
 
       <div id="admin-login" style="margin-top:14px;">
-        <div id="admin-password-box">
-          <label class="field-label" for="admin-email">Admin email</label>
-          <input id="admin-email" class="field-input" type="email" autocomplete="username" placeholder="Enter admin email">
+        <form id="admin-password-box" onsubmit="event.preventDefault(); loginAdminPassword();">
           <label class="field-label" for="admin-password">Admin password</label>
           <input id="admin-password" class="field-input" type="password" autocomplete="current-password" placeholder="Enter admin password">
-          <button type="button" class="submit-btn admin-full" onclick="loginAdminPassword()">Sign In</button>
+          <button type="submit" class="submit-btn admin-full">Sign In</button>
+        </form>
+        <div id="admin-forgot-wrap" style="text-align:center;">
+          <button type="button" class="admin-link-toggle" onclick="forgotAdminPassword()">Forgot password?</button>
         </div>
-        <div id="admin-otp-toggle-wrap" class="hidden" style="text-align:center;">
-          <button type="button" class="admin-link-toggle" onclick="toggleAdminOtpMode()">Use email one-time code instead</button>
+      </div>
+
+      <div id="admin-forgot-sent" class="hidden" style="margin-top:14px;text-align:center;">
+        <div class="admin-note" style="text-align:left;">
+          <strong style="display:block;margin-bottom:4px;color:#124d3a;">Password reset email sent</strong>
+          <span>Open your built-in admin Gmail mailbox and click <strong>Reset Admin Password</strong> to set a new password. The link expires in 10 minutes.</span>
         </div>
-        <div id="admin-otp-box" class="hidden">
-          <hr class="admin-divider">
-          <label class="field-label" for="admin-otp-email">Admin email</label>
-          <input id="admin-otp-email" class="field-input" type="email" autocomplete="username" placeholder="Enter admin email">
-          <button type="button" class="submit-btn admin-full" onclick="requestAdminCode()">Send sign-in code</button>
-          <label class="field-label" for="admin-code">One-time code</label>
-          <input id="admin-code" class="field-input" inputmode="numeric" maxlength="6" placeholder="6-digit code">
-          <button type="button" class="btn-primary admin-full" onclick="verifyAdminCode()">Verify &amp; Sign In</button>
-        </div>
+        <a id="admin-gmail-link" class="submit-btn admin-full" style="display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;background:#c82333;" href="https://mail.google.com/mail/u/0/#inbox" target="_blank" rel="noopener noreferrer">
+          Open Gmail Inbox
+        </a>
+        <button type="button" class="btn-close-modal" onclick="showAdminView('login'); adminMessage('', false);">Back to Sign In</button>
       </div>
 
       <div id="admin-dashboard" class="hidden">
@@ -685,6 +684,19 @@
       });
 
       document.getElementById("inquiry-form").addEventListener("submit", handleOrderSubmit);
+      var copyrightEl = document.getElementById("footer-copyright");
+      if (copyrightEl) {
+        var lastCopyrightTap = 0;
+        copyrightEl.addEventListener("click", function () {
+          var now = Date.now();
+          if (now - lastCopyrightTap <= 450) {
+            lastCopyrightTap = 0;
+            openAdminLogin();
+          } else {
+            lastCopyrightTap = now;
+          }
+        });
+      }
       window.addEventListener("hashchange", applyRouteFromHash);
       window.addEventListener("scroll", function () {
         if (!popupModalOpen) hideProductPopup();
@@ -724,7 +736,10 @@
 
     function applyRouteFromHash() {
       var h = (window.location.hash || "").toLowerCase();
-      if (h === "#products" || h === "#order-section") {
+      if (h === "#admin") {
+        showPage("home", { fromHash: true, skipScroll: true });
+        openAdminLogin();
+      } else if (h === "#products" || h === "#order-section") {
         showPage("products", { fromHash: true, skipScroll: h === "#order-section" });
         if (h === "#order-section") {
           setTimeout(function () {
@@ -1552,18 +1567,31 @@
     function showAdminView(view) {
       document.getElementById("admin-setup").classList.toggle("hidden", view !== "setup");
       document.getElementById("admin-login").classList.toggle("hidden", view !== "login");
+      document.getElementById("admin-forgot-sent").classList.toggle("hidden", view !== "forgot");
       document.getElementById("admin-dashboard").classList.toggle("hidden", view !== "dashboard");
+    }
+
+    function adminAuthHeaders(extra) {
+      var h = extra ? Object.assign({}, extra) : {};
+      if (adminToken) h["Authorization"] = "Bearer " + adminToken;
+      return h;
+    }
+
+    function clearAdminSecretInputs() {
+      ["admin-password", "admin-setup-password", "admin-setup-confirm"].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.value = "";
+      });
     }
 
     async function openAdminLogin() {
       document.getElementById("admin-modal").classList.remove("hidden");
       adminMessage("", false);
       try {
-        var headers = adminToken ? { "X-Admin-Token": adminToken } : {};
-        var r = await fetch(API_BASE + "/api/admin/status", { headers: headers });
+        var r = await fetch(API_BASE + "/api/admin/status", { headers: adminAuthHeaders() });
         if (!r.ok) throw new Error("Unable to reach admin service.");
         var status = await r.json();
-        document.getElementById("admin-otp-toggle-wrap").classList.toggle("hidden", !status.emailOtpAvailable);
+        document.getElementById("admin-forgot-wrap").classList.toggle("hidden", Boolean(status.passcodeConfigured));
         if (status.authenticated) {
           showAdminView("dashboard");
           await loadAdminProducts();
@@ -1578,8 +1606,14 @@
       }
     }
 
-    function closeAdmin() { document.getElementById("admin-modal").classList.add("hidden"); }
-    function toggleAdminOtpMode() { document.getElementById("admin-otp-box").classList.toggle("hidden"); }
+    function closeAdmin() {
+      clearAdminSecretInputs();
+      document.getElementById("admin-modal").classList.add("hidden");
+      if ((window.location.hash || "").toLowerCase() === "#admin") {
+        history.replaceState(null, "", "#home");
+      }
+    }
+
     function adminMessage(msg, isError) {
       var el = document.getElementById("admin-message");
       el.textContent = msg;
@@ -1587,25 +1621,26 @@
     }
 
     async function setupAdminPassword() {
-      var email = document.getElementById("admin-setup-email").value.trim();
       var password = document.getElementById("admin-setup-password").value;
       var confirmPw = document.getElementById("admin-setup-confirm").value;
-      if (!email || !password) { adminMessage("Please enter your admin email and password.", true); return; }
-      if (password.length < 6) { adminMessage("Password must be at least 6 characters.", true); return; }
+      if (!password) { adminMessage("Please create an admin password.", true); return; }
+      if (password.length < 10 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) {
+        adminMessage("Password must be at least 10 characters and include both letters and numbers.", true);
+        return;
+      }
       if (password !== confirmPw) { adminMessage("Passwords do not match.", true); return; }
       try {
         var r = await fetch(API_BASE + "/api/admin/setup", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email: email, password: password })
+          body: JSON.stringify({ password: password })
         });
         var d = await r.json();
         if (!r.ok) throw new Error(d.message || "Setup failed.");
         adminToken = d.token;
-        document.getElementById("admin-setup-password").value = "";
-        document.getElementById("admin-setup-confirm").value = "";
+        clearAdminSecretInputs();
         showAdminView("dashboard");
-        adminMessage("Admin password created. You are signed in.", false);
+        adminMessage("Admin password saved. You are signed in.", false);
         await loadAdminProducts();
       } catch (e) {
         adminMessage(e.message, true);
@@ -1613,19 +1648,18 @@
     }
 
     async function loginAdminPassword() {
-      var email = document.getElementById("admin-email").value.trim();
       var password = document.getElementById("admin-password").value;
-      if (!email || !password) { adminMessage("Please enter your admin email and password.", true); return; }
+      if (!password) { adminMessage("Please enter the admin password.", true); return; }
       try {
         var r = await fetch(API_BASE + "/api/admin/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email: email, password: password })
+          body: JSON.stringify({ password: password })
         });
         var d = await r.json();
         if (!r.ok) throw new Error(d.message || "Sign-in failed.");
         adminToken = d.token;
-        document.getElementById("admin-password").value = "";
+        clearAdminSecretInputs();
         showAdminView("dashboard");
         adminMessage("Signed in.", false);
         await loadAdminProducts();
@@ -1634,34 +1668,23 @@
       }
     }
 
-    async function requestAdminCode() {
-      var email = document.getElementById("admin-otp-email").value.trim();
+    async function forgotAdminPassword() {
       try {
-        var r = await fetch(API_BASE + "/api/admin/request-code", {
+        adminMessage("Sending password reset link...", false);
+        var r = await fetch(API_BASE + "/api/admin/forgot-password", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email: email })
+          body: JSON.stringify({})
         });
         var d = await r.json();
-        adminMessage(d.message || "Request completed.", !r.ok);
-      } catch (e) {
-        adminMessage("Could not contact the admin service.", true);
-      }
-    }
-
-    async function verifyAdminCode() {
-      try {
-        var r = await fetch(API_BASE + "/api/admin/verify-code", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: document.getElementById("admin-code").value.trim() })
-        });
-        var d = await r.json();
-        if (!r.ok) throw new Error(d.message || "Sign-in failed.");
-        adminToken = d.token;
-        showAdminView("dashboard");
-        adminMessage("Signed in.", false);
-        await loadAdminProducts();
+        if (!r.ok) throw new Error(d.message || "Could not send reset email.");
+        var linkEl = document.getElementById("admin-gmail-link");
+        if (linkEl && typeof d.gmailUrl === "string" && d.gmailUrl.indexOf("https://mail.google.com/") === 0) {
+          linkEl.href = d.gmailUrl;
+        }
+        clearAdminSecretInputs();
+        showAdminView("forgot");
+        adminMessage(d.message || "Reset email sent.", false);
       } catch (e) {
         adminMessage(e.message, true);
       }
@@ -1669,7 +1692,7 @@
 
     async function loadAdminProducts() {
       try {
-        var r = await fetch(API_BASE + "/api/admin/products", { headers: { "X-Admin-Token": adminToken } });
+        var r = await fetch(API_BASE + "/api/admin/products", { headers: adminAuthHeaders() });
         if (!r.ok) throw new Error("Admin session expired. Sign in again.");
         var rows = await r.json();
         var el = document.getElementById("admin-product-list");
@@ -1721,7 +1744,7 @@
       var dataUrl = await readFileAsDataUrl(file);
       var r = await fetch(API_BASE + "/api/admin/upload", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Admin-Token": adminToken },
+        headers: adminAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ mimeType: file.type, data: dataUrl })
       });
       var d = await r.json();
@@ -1783,7 +1806,7 @@
     async function loadAdminAds() {
       var el = document.getElementById("admin-ad-list");
       if (!el) return;
-      var r = await fetch(API_BASE + "/api/admin/ads", { headers: { "X-Admin-Token": adminToken } });
+      var r = await fetch(API_BASE + "/api/admin/ads", { headers: adminAuthHeaders() });
       if (!r.ok) return;
       var rows = await r.json();
       el.innerHTML = "";
@@ -1856,7 +1879,7 @@
       try {
         var r = await fetch(url, {
           method: isNew ? "POST" : "PUT",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": adminToken },
+          headers: adminAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(payload)
         });
         var d = await r.json();
@@ -1881,7 +1904,7 @@
       try {
         var r = await fetch(API_BASE + "/api/admin/ads/" + encodeURIComponent(id), {
           method: "DELETE",
-          headers: { "X-Admin-Token": adminToken }
+          headers: adminAuthHeaders()
         });
         if (!r.ok) throw new Error("Could not delete ad.");
         await loadAdminAds();
@@ -1895,7 +1918,7 @@
     async function loadAdminOrders() {
       var el = document.getElementById("admin-order-list");
       if (!el) return;
-      var r = await fetch(API_BASE + "/api/admin/orders", { headers: { "X-Admin-Token": adminToken } });
+      var r = await fetch(API_BASE + "/api/admin/orders", { headers: adminAuthHeaders() });
       if (!r.ok) return;
       var rows = await r.json();
       el.innerHTML = "";
@@ -1914,7 +1937,7 @@
         save.onclick = async function () {
           var resp = await fetch(API_BASE + "/api/admin/orders/" + encodeURIComponent(o.orderId) + "/status", {
             method: "PUT",
-            headers: { "Content-Type": "application/json", "X-Admin-Token": adminToken },
+            headers: adminAuthHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ status: select.value })
           });
           if (!resp.ok) { adminMessage("Could not update order status.", true); return; }
@@ -1934,7 +1957,7 @@
     }
 
     async function loadAdminSettings() {
-      var r = await fetch(API_BASE + "/api/admin/settings", { headers: { "X-Admin-Token": adminToken } });
+      var r = await fetch(API_BASE + "/api/admin/settings", { headers: adminAuthHeaders() });
       if (!r.ok) return;
       var c = await r.json();
       [["phone", c.phone], ["email", c.email], ["location", c.location], ["youtube", c.youtubeUrl], ["whatsapp", c.whatsappUrl], ["app", c.appLink], ["founder", c.founderName], ["founder-photo", c.founderPhotoUrl], ["logo", c.logoUrl]].forEach(function (x) {
@@ -1959,7 +1982,7 @@
       try {
         var r = await fetch(API_BASE + "/api/admin/settings", {
           method: "PUT",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": adminToken },
+          headers: adminAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(payload)
         });
         if (!r.ok) throw new Error("Could not save website details.");
@@ -2016,7 +2039,7 @@
       try {
         var r = await fetch(url, {
           method: isNew ? "POST" : "PUT",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": adminToken },
+          headers: adminAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(payload)
         });
         if (!r.ok) throw new Error("Could not save product.");
@@ -2040,7 +2063,7 @@
       try {
         var r = await fetch(API_BASE + "/api/admin/products/" + encodeURIComponent(id), {
           method: "DELETE",
-          headers: { "X-Admin-Token": adminToken }
+          headers: adminAuthHeaders()
         });
         if (!r.ok) throw new Error("Could not delete product.");
         await loadAdminProducts();
@@ -2052,8 +2075,9 @@
     }
 
     async function adminLogout() {
-      try { await fetch(API_BASE + "/api/admin/logout", { method: "POST", headers: { "X-Admin-Token": adminToken } }); } catch (e) {}
+      try { await fetch(API_BASE + "/api/admin/logout", { method: "POST", headers: adminAuthHeaders() }); } catch (e) {}
       adminToken = "";
+      clearAdminSecretInputs();
       cancelAdminProductEdit();
       cancelAdminAdEdit();
       await openAdminLogin();
